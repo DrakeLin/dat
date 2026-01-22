@@ -571,3 +571,57 @@ def create_iceberg_compat_v1(case: TestCaseInfo, spark: SparkSession):
     )
     delta_table.upgradeTableProtocol(3, 7)
     df.repartition(1).write.format("delta").mode("append").save(case.delta_root)
+
+
+@reference_table(
+    name="timestamp_nanos",
+    description="Table with nanosecond precision timestamps, checkpointing, and parsed stats",
+)
+def create_timestamp_nanos(case: TestCaseInfo, spark: SparkSession):
+    # Configure Spark to write timestamps with nanosecond precision
+    spark.conf.set("spark.sql.parquet.outputTimestampType", "TIMESTAMP_NANOS")
+
+    schema = types.StructType(
+        [
+            types.StructField("id", types.IntegerType()),
+            types.StructField("timestamp", types.TimestampType()),
+            types.StructField("data", types.StringType()),
+        ]
+    )
+
+    delta_path = str(Path(case.delta_root).absolute())
+
+    # Create table with checkpointing every 5 commits and parsed stats enabled
+    # Parsed stats are critical to test the behavior in delta-kernel-rs/pull/1653
+    DeltaTable.create(spark).location(delta_path).addColumns(schema).property(
+        "delta.checkpointInterval", "5"
+    ).property("delta.checkpoint.writeStatsAsStruct", "true").execute()
+
+    # Create 12 commits to trigger multiple checkpoints (at least 2)
+    # This ensures we're exercising checkpointing behavior
+    for i in range(12):
+        data = [
+            (
+                i * 3,
+                datetime(2024, 1, 1) + timedelta(hours=i, microseconds=i * 100),
+                f"data_{i}_0",
+            ),
+            (
+                i * 3 + 1,
+                datetime(2024, 1, 1) + timedelta(hours=i + 1, microseconds=(i + 1) * 100),
+                f"data_{i}_1",
+            ),
+            (
+                i * 3 + 2,
+                datetime(2024, 1, 1) + timedelta(hours=i + 2, microseconds=(i + 2) * 100),
+                f"data_{i}_2",
+            ),
+        ]
+        df = spark.createDataFrame(data, schema=schema)
+        df.repartition(1).write.format("delta").mode("append").save(case.delta_root)
+
+    # Verify that checkpoints were created
+    assert any(
+        path.suffixes == [".checkpoint", ".parquet"]
+        for path in (Path(case.delta_root) / "_delta_log").iterdir()
+    )
